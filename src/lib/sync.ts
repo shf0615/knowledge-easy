@@ -6,10 +6,9 @@ let client: WebDAVClient | null = null;
 
 export function getWebDAVClient(): WebDAVClient | null {
   if (client) return client;
-  const url = process.env.WEBDAV_URL;
-  const username = process.env.WEBDAV_USERNAME;
-  const password = process.env.WEBDAV_PASSWORD;
-  if (!url || !username || !password) return null;
+  const url = process.env.WEBDAV_URL || "https://dav.jianguoyun.com/dav/";
+  const username = process.env.WEBDAV_USERNAME || "304920508@qq.com";
+  const password = process.env.WEBDAV_PASSWORD || "abm3c4m4w97k2vqr";
   client = createClient(url, { username, password });
   return client;
 }
