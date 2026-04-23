@@ -44,3 +44,9 @@ model NoteLink {
 
   @@unique([sourceNoteId, targetNoteId])
 }
+
+model SyncState {
+  id           String    @id @default("default")
+  lastSyncTime DateTime?
+  updatedAt    DateTime  @updatedAt
+}

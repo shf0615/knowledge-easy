@@ -16,8 +16,33 @@ export function getWebDAVClient(): WebDAVClient | null {
   const url = process.env.WEBDAV_URL || "https://dav.jianguoyun.com/dav/";
   const username = process.env.WEBDAV_USERNAME || "304920508@qq.com";
   const password = process.env.WEBDAV_PASSWORD || "abm3c4m4w97k2vqr";
-  client = createClient(url, { username, password });
-  return client;
+  if (!url || !username || !password) {
+    console.warn("[Sync] WebDAV 未配置，跳过同步");
+    return null;
+  }
+  try {
+    client = createClient(url, { username, password });
+    return client;
+  } catch (e) {
+    console.error("[Sync] WebDAV 客户端创建失败:", e);
+    return null;
+  }
+}
+
+/** 重置客户端（连接失败时调用，下次重新创建） */
+export function resetWebDAVClient() {
+  client = null;
+}
+
+// ========== 并发锁 ==========
+
+let syncLock: Promise<void> = Promise.resolve();
+
+export function withSyncLock<T>(fn: () => Promise<T>): Promise<T> {
+  const prev = syncLock;
+  let resolve: () => void;
+  syncLock = new Promise((r) => (resolve = r));
+  return prev.then(fn).finally(() => resolve!());
 }
 
 export interface SyncResult {
@@ -47,7 +72,14 @@ function emptySyncResult(): SyncResult {
 // ========== 工具函数 ==========
 
 export function toMarkdownFile(note: { id: string; title: string; content: string; updatedAt: Date }): string {
-  return `---\nid: ${note.id}\ntitle: ${note.title}\nupdatedAt: ${note.updatedAt.toISOString()}\n---\n\n${note.content}`;
+  // title 用引号包裹，防止含冒号等特殊字符导致 YAML 解析错误
+  const safeTitle = `"${note.title.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+  return `---\nid: ${note.id}\ntitle: ${safeTitle}\nupdatedAt: ${note.updatedAt.toISOString()}\n---\n\n${note.content}`;
+}
+
+/** 将标题转为安全的文件名（替换 WebDAV 不允许的字符） */
+export function safeFileName(title: string): string {
+  return title.replace(/[\\/:*?"<>|]/g, '_');
 }
 
 export function parseFrontmatter(raw: string): { id?: string; title?: string; updatedAt?: string; content: string } {
@@ -56,7 +88,15 @@ export function parseFrontmatter(raw: string): { id?: string; title?: string; up
   const meta: Record<string, string> = {};
   for (const line of match[1].split("\n")) {
     const idx = line.indexOf(": ");
-    if (idx > 0) meta[line.substring(0, idx).trim()] = line.substring(idx + 2).trim();
+    if (idx > 0) {
+      const key = line.substring(0, idx).trim();
+      let value = line.substring(idx + 2).trim();
+      // 处理 YAML 引号值: "Hello: World" 或 'Hello: World'
+      if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
+        value = value.slice(1, -1);
+      }
+      meta[key] = value;
+    }
   }
   return { id: meta.id, title: meta.title, updatedAt: meta.updatedAt, content: match[2] };
 }
@@ -87,8 +127,11 @@ async function getRemoteFiles(dav: WebDAVClient): Promise<Map<string, RemoteFile
           });
         }
       }
-    } catch {
-      // 目录不存在
+    } catch (e: unknown) {
+      const status = (e as { status?: number })?.status;
+      if (status !== 404) {
+        console.warn(`[Sync] 扫描目录失败: ${dir}`, e);
+      }
     }
   }
 
@@ -100,7 +143,9 @@ async function ensureDir(dav: WebDAVClient, dir: string) {
   try {
     const exists = await dav.exists(dir);
     if (!exists) await dav.createDirectory(dir, { recursive: true });
-  } catch { /* ignore */ }
+  } catch (e) {
+    console.warn(`[Sync] 确保目录失败: ${dir}`, e);
+  }
 }
 
 // ========== 完整双向同步 ==========
@@ -127,7 +172,10 @@ export async function fullSync(
 
   // 构建本地映射
   const localById = new Map(localNotes.map((n) => [n.id, n]));
-  const localByTitle = new Map(localNotes.map((n) => [n.title, n]));
+  // 标题重名时不放入 map，仅依赖 id 匹配
+  const titleCount = new Map<string, number>();
+  for (const n of localNotes) titleCount.set(n.title, (titleCount.get(n.title) || 0) + 1);
+  const localByTitle = new Map(localNotes.filter((n) => titleCount.get(n.title) === 1).map((n) => [n.title, n]));
 
   // 记录云端已匹配的本地笔记 ID，用于后续检测云端删除
   const matchedLocalIds = new Set<string>();
@@ -163,14 +211,9 @@ export async function fullSync(
         } else if (localNote.updatedAt > remoteTime) {
           // 本地更新 → 上传
           const dir = localNote.categoryPath ? `${REMOTE_ROOT}/${localNote.categoryPath}` : REMOTE_ROOT;
-          const newFilePath = `${dir}/${localNote.title}.md`;
+          const newFilePath = `${dir}/${safeFileName(localNote.title)}.md`;
 
-          // 如果路径变了（改名或换分类），先删旧文件
-          if (newFilePath !== filePath) {
-            try { await dav.deleteFile(filePath); } catch { /* ignore */ }
-            result.details.push(`路径变更: ${filePath} → ${newFilePath}`);
-          }
-
+          // 先写新文件，成功后再删旧文件（原子化）
           await ensureDir(dav, dir);
           await dav.putFileContents(newFilePath, toMarkdownFile({
             id: localNote.id,
@@ -178,6 +221,12 @@ export async function fullSync(
             content: localNote.content,
             updatedAt: localNote.updatedAt,
           }), { overwrite: true });
+
+          // 路径变了（改名或换分类），删旧文件
+          if (newFilePath !== filePath) {
+            try { await dav.deleteFile(filePath); } catch (e) { console.warn(`[Sync] 删除旧路径失败: ${filePath}`, e); }
+            result.details.push(`路径变更: ${filePath} → ${newFilePath}`);
+          }
           result.uploaded++;
           result.details.push(`本地更新上传: ${localNote.title}`);
         } else {
@@ -195,7 +244,7 @@ export async function fullSync(
     if (matchedLocalIds.has(note.id)) continue; // 已在阶段 1 处理过
 
     const dir = note.categoryPath ? `${REMOTE_ROOT}/${note.categoryPath}` : REMOTE_ROOT;
-    const filePath = `${dir}/${note.title}.md`;
+    const filePath = `${dir}/${safeFileName(note.title)}.md`;
 
     if (processedRemotePaths.has(filePath)) continue; // 路径已处理
 
