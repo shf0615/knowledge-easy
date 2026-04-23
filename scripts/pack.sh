@@ -36,7 +36,7 @@ tar -czf "$PACK_PATH" \
   src/ \
   prisma/ \
   public/ \
-  agent-skill/ \
+  knowledge-base/ \
   package.json \
   package-lock.json \
   tsconfig.json \

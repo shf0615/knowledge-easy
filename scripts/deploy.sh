@@ -104,12 +104,8 @@ fi
 echo ""
 echo "[3/6] 初始化数据库..."
 npx prisma generate --no-hints 2>/dev/null
-if [ ! -f "$PROJECT_DIR/dev.db" ] || [ "$(stat -c%s "$PROJECT_DIR/dev.db" 2>/dev/null || echo 0)" -lt 100 ]; then
-  npx prisma migrate deploy 2>/dev/null || npx prisma db push --accept-data-loss 2>/dev/null
-  echo "  [ok] 数据库已初始化"
-else
-  echo "  [ok] 数据库已存在"
-fi
+npx prisma migrate deploy 2>/dev/null || npx prisma db push --accept-data-loss 2>/dev/null
+echo "  [ok] 数据库已初始化（迁移已同步）"
 
 # =========================================
 # 4. 检查端口
