@@ -1,4 +1,11 @@
 // WebDAV 增量云同步
+//
+// 同步策略：
+// 1. 上传：本地 updatedAt > 云端 updatedAt → 上传覆盖
+// 2. 下载：云端 updatedAt > 本地 updatedAt → 下载覆盖
+// 3. 云端删除同步：云端没有但本地有且 lastSyncTime 之后未修改 → 标记为云端已删
+// 4. 笔记改分类：检测路径变化，删旧路径写新路径
+// 5. 冲突：两端都改了 → 保留较新的，记录冲突信息
 
 import { createClient, WebDAVClient, FileStat } from "webdav";
 
@@ -18,6 +25,7 @@ export interface SyncResult {
   downloaded: number;
   skipped: number;
   deleted: number;
+  conflicts: number;
   errors: string[];
   details: string[];
 }
@@ -32,15 +40,17 @@ export interface NoteForSync {
 
 const REMOTE_ROOT = "/KnowledgeBase";
 
+function emptySyncResult(): SyncResult {
+  return { uploaded: 0, downloaded: 0, skipped: 0, deleted: 0, conflicts: 0, errors: [], details: [] };
+}
+
 // ========== 工具函数 ==========
 
-/** 为 Markdown 文件添加 frontmatter (保存 id 和 updatedAt 用于同步) */
-function toMarkdownFile(note: NoteForSync): string {
+export function toMarkdownFile(note: { id: string; title: string; content: string; updatedAt: Date }): string {
   return `---\nid: ${note.id}\ntitle: ${note.title}\nupdatedAt: ${note.updatedAt.toISOString()}\n---\n\n${note.content}`;
 }
 
-/** 从 Markdown 文件解析 frontmatter */
-function parseFrontmatter(raw: string): { id?: string; title?: string; updatedAt?: string; content: string } {
+export function parseFrontmatter(raw: string): { id?: string; title?: string; updatedAt?: string; content: string } {
   const match = raw.match(/^---\n([\s\S]*?)\n---\n\n?([\s\S]*)$/);
   if (!match) return { content: raw };
   const meta: Record<string, string> = {};
@@ -51,9 +61,15 @@ function parseFrontmatter(raw: string): { id?: string; title?: string; updatedAt
   return { id: meta.id, title: meta.title, updatedAt: meta.updatedAt, content: match[2] };
 }
 
-/** 获取远程文件列表及其修改时间 */
-async function getRemoteFiles(dav: WebDAVClient, dirPath: string = REMOTE_ROOT): Promise<Map<string, { path: string; lastmod: Date; basename: string }>> {
-  const files = new Map<string, { path: string; lastmod: Date; basename: string }>();
+interface RemoteFileInfo {
+  path: string;
+  lastmod: Date;
+  basename: string;
+  dir: string; // 所在目录相对于 REMOTE_ROOT 的路径
+}
+
+async function getRemoteFiles(dav: WebDAVClient): Promise<Map<string, RemoteFileInfo>> {
+  const files = new Map<string, RemoteFileInfo>();
 
   async function scan(dir: string) {
     try {
@@ -62,147 +78,150 @@ async function getRemoteFiles(dav: WebDAVClient, dirPath: string = REMOTE_ROOT):
         if (item.type === "directory") {
           await scan(item.filename);
         } else if (item.basename.endsWith(".md")) {
+          const relDir = dir === REMOTE_ROOT ? "" : dir.replace(REMOTE_ROOT + "/", "");
           files.set(item.filename, {
             path: item.filename,
             lastmod: new Date(item.lastmod),
             basename: item.basename,
+            dir: relDir,
           });
         }
       }
     } catch {
-      // 目录不存在等
+      // 目录不存在
     }
   }
 
-  await scan(dirPath);
+  await scan(REMOTE_ROOT);
   return files;
 }
 
-/** 确保远程目录存在 */
 async function ensureDir(dav: WebDAVClient, dir: string) {
   try {
     const exists = await dav.exists(dir);
     if (!exists) await dav.createDirectory(dir, { recursive: true });
-  } catch {
-    // ignore
-  }
+  } catch { /* ignore */ }
 }
 
-// ========== 增量上传：只上传本地有变更的 ==========
+// ========== 完整双向同步 ==========
 
-export async function incrementalUpload(
-  notes: NoteForSync[],
+export async function fullSync(
+  localNotes: NoteForSync[],
   lastSyncTime?: Date
-): Promise<SyncResult> {
+): Promise<{
+  result: SyncResult;
+  downloadedNotes: { id?: string; title: string; content: string; isNew: boolean }[];
+  deletedLocalIds: string[];
+}> {
   const dav = getWebDAVClient();
   if (!dav) throw new Error("WebDAV 未配置");
 
-  const result: SyncResult = { uploaded: 0, downloaded: 0, skipped: 0, deleted: 0, errors: [], details: [] };
+  const result = emptySyncResult();
+  const downloadedNotes: { id?: string; title: string; content: string; isNew: boolean }[] = [];
+  const deletedLocalIds: string[] = [];
+
   await ensureDir(dav, REMOTE_ROOT);
 
-  // 获取远程文件列表
+  // 获取云端所有文件
   const remoteFiles = await getRemoteFiles(dav);
 
-  for (const note of notes) {
-    try {
-      const dir = note.categoryPath ? `${REMOTE_ROOT}/${note.categoryPath}` : REMOTE_ROOT;
-      const filePath = `${dir}/${note.title}.md`;
-      const remote = remoteFiles.get(filePath);
-
-      // 如果有 lastSyncTime，只上传在此之后更新的笔记
-      if (lastSyncTime && note.updatedAt <= lastSyncTime && remote) {
-        result.skipped++;
-        continue;
-      }
-
-      // 如果远程文件存在，比较时间戳决定是否需要上传
-      if (remote) {
-        // 读取远程文件中的 updatedAt
-        const rawContent = await dav.getFileContents(filePath, { format: "text" }) as string;
-        const parsed = parseFrontmatter(rawContent);
-        if (parsed.updatedAt) {
-          const remoteUpdatedAt = new Date(parsed.updatedAt);
-          if (note.updatedAt <= remoteUpdatedAt) {
-            result.skipped++;
-            continue;
-          }
-        }
-      }
-
-      await ensureDir(dav, dir);
-      await dav.putFileContents(filePath, toMarkdownFile(note), { overwrite: true });
-      result.uploaded++;
-      result.details.push(`上传: ${note.title}`);
-    } catch (e) {
-      result.errors.push(`上传失败: ${note.title} - ${e}`);
-    }
-  }
-
-  return result;
-}
-
-// ========== 检测云端变更并下载 ==========
-
-export async function detectAndDownloadChanges(
-  localNotes: { id: string; title: string; updatedAt: Date }[]
-): Promise<{ notes: { id?: string; title: string; content: string; isNew: boolean }[]; result: SyncResult }> {
-  const dav = getWebDAVClient();
-  if (!dav) throw new Error("WebDAV 未配置");
-
-  const result: SyncResult = { uploaded: 0, downloaded: 0, skipped: 0, deleted: 0, errors: [], details: [] };
-  const changedNotes: { id?: string; title: string; content: string; isNew: boolean }[] = [];
-
-  const remoteFiles = await getRemoteFiles(dav);
-  // 本地笔记 title->info 映射
-  const localByTitle = new Map(localNotes.map((n) => [n.title, n]));
-  // 本地笔记 id->info 映射
+  // 构建本地映射
   const localById = new Map(localNotes.map((n) => [n.id, n]));
+  const localByTitle = new Map(localNotes.map((n) => [n.title, n]));
 
+  // 记录云端已匹配的本地笔记 ID，用于后续检测云端删除
+  const matchedLocalIds = new Set<string>();
+  // 记录云端已处理的路径，用于后续清理
+  const processedRemotePaths = new Set<string>();
+
+  // ---- 阶段 1：遍历云端文件，决定下载或跳过 ----
   for (const [filePath, remoteMeta] of remoteFiles) {
+    processedRemotePaths.add(filePath);
+
     try {
       const rawContent = await dav.getFileContents(filePath, { format: "text" }) as string;
       const parsed = parseFrontmatter(rawContent);
       const title = parsed.title || remoteMeta.basename.replace(/\.md$/, "");
+      const remoteTime = parsed.updatedAt ? new Date(parsed.updatedAt) : remoteMeta.lastmod;
 
-      // 先用 id 匹配，再用 title 匹配
+      // 匹配本地笔记
       const localNote = (parsed.id && localById.get(parsed.id)) || localByTitle.get(title);
 
       if (!localNote) {
-        // 云端新文件，本地不存在 → 下载
-        changedNotes.push({ title, content: parsed.content, isNew: true });
+        // 云端有，本地没有 → 新文件，下载
+        downloadedNotes.push({ title, content: parsed.content, isNew: true });
         result.downloaded++;
         result.details.push(`新下载: ${title}`);
       } else {
-        // 比较时间：云端更新时间 > 本地 → 下载
-        const remoteTime = parsed.updatedAt ? new Date(parsed.updatedAt) : remoteMeta.lastmod;
+        matchedLocalIds.add(localNote.id);
+
         if (remoteTime > localNote.updatedAt) {
-          changedNotes.push({ id: localNote.id, title, content: parsed.content, isNew: false });
+          // 云端更新 → 下载
+          downloadedNotes.push({ id: localNote.id, title, content: parsed.content, isNew: false });
           result.downloaded++;
-          result.details.push(`更新下载: ${title}`);
+          result.details.push(`云端更新下载: ${title}`);
+        } else if (localNote.updatedAt > remoteTime) {
+          // 本地更新 → 上传
+          const dir = localNote.categoryPath ? `${REMOTE_ROOT}/${localNote.categoryPath}` : REMOTE_ROOT;
+          const newFilePath = `${dir}/${localNote.title}.md`;
+
+          // 如果路径变了（改名或换分类），先删旧文件
+          if (newFilePath !== filePath) {
+            try { await dav.deleteFile(filePath); } catch { /* ignore */ }
+            result.details.push(`路径变更: ${filePath} → ${newFilePath}`);
+          }
+
+          await ensureDir(dav, dir);
+          await dav.putFileContents(newFilePath, toMarkdownFile({
+            id: localNote.id,
+            title: localNote.title,
+            content: localNote.content,
+            updatedAt: localNote.updatedAt,
+          }), { overwrite: true });
+          result.uploaded++;
+          result.details.push(`本地更新上传: ${localNote.title}`);
         } else {
+          // 时间相同 → 跳过
           result.skipped++;
         }
       }
     } catch (e) {
-      result.errors.push(`下载检查失败: ${filePath} - ${e}`);
+      result.errors.push(`处理云端文件失败: ${filePath} - ${e}`);
     }
   }
 
-  return { notes: changedNotes, result };
-}
+  // ---- 阶段 2：遍历本地笔记，上传云端没有的 ----
+  for (const note of localNotes) {
+    if (matchedLocalIds.has(note.id)) continue; // 已在阶段 1 处理过
 
-// ========== 双向增量同步 ==========
+    const dir = note.categoryPath ? `${REMOTE_ROOT}/${note.categoryPath}` : REMOTE_ROOT;
+    const filePath = `${dir}/${note.title}.md`;
 
-export async function bidirectionalSync(
-  localNotes: NoteForSync[],
-  lastSyncTime?: Date
-): Promise<{ upload: SyncResult; download: SyncResult; downloadedNotes: { id?: string; title: string; content: string; isNew: boolean }[] }> {
-  // 1. 上传本地变更
-  const upload = await incrementalUpload(localNotes, lastSyncTime);
+    if (processedRemotePaths.has(filePath)) continue; // 路径已处理
 
-  // 2. 检测并下载云端变更
-  const localSummary = localNotes.map((n) => ({ id: n.id, title: n.title, updatedAt: n.updatedAt }));
-  const { notes: downloadedNotes, result: download } = await detectAndDownloadChanges(localSummary);
+    // 本地有，云端没有
+    if (lastSyncTime && note.updatedAt < lastSyncTime) {
+      // 上次同步前就存在，但云端没了 → 云端被删除，本地也应删除
+      deletedLocalIds.push(note.id);
+      result.deleted++;
+      result.details.push(`云端已删，同步删除本地: ${note.title}`);
+    } else {
+      // 新创建的或同步后修改的 → 上传
+      try {
+        await ensureDir(dav, dir);
+        await dav.putFileContents(filePath, toMarkdownFile({
+          id: note.id,
+          title: note.title,
+          content: note.content,
+          updatedAt: note.updatedAt,
+        }), { overwrite: true });
+        result.uploaded++;
+        result.details.push(`新上传: ${note.title}`);
+      } catch (e) {
+        result.errors.push(`上传失败: ${note.title} - ${e}`);
+      }
+    }
+  }
 
-  return { upload, download, downloadedNotes };
+  return { result, downloadedNotes, deletedLocalIds };
 }

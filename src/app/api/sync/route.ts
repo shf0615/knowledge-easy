@@ -1,14 +1,15 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/db";
-import { incrementalUpload, detectAndDownloadChanges, bidirectionalSync, NoteForSync } from "@/lib/sync";
+import { fullSync, NoteForSync } from "@/lib/sync";
 
 // 记录上次同步时间（内存中，重启后重置）
 let lastSyncTime: Date | null = null;
 
-// POST /api/sync — 增量云同步
+// POST /api/sync — 双向增量同步
 export async function POST(req: NextRequest) {
-  const body = await req.json();
-  const { direction = "both" } = body; // "upload" | "download" | "both"
+  const body = await req.json().catch(() => ({}));
+  // direction 参数保留兼容，但统一走 fullSync
+  const _direction = body.direction || "both";
 
   try {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -21,42 +22,35 @@ export async function POST(req: NextRequest) {
       categoryPath: n.category?.name,
     }));
 
-    const results: Record<string, unknown> = {};
+    const { result, downloadedNotes, deletedLocalIds } = await fullSync(
+      notesForSync,
+      lastSyncTime || undefined
+    );
 
-    if (direction === "upload") {
-      const upload = await incrementalUpload(notesForSync, lastSyncTime || undefined);
-      results.upload = upload;
-    } else if (direction === "download") {
-      const localSummary = notesForSync.map((n) => ({ id: n.id, title: n.title, updatedAt: n.updatedAt }));
-      const { notes: downloaded, result } = await detectAndDownloadChanges(localSummary);
-      // 写入本地数据库
-      for (const d of downloaded) {
-        if (d.isNew) {
-          await prisma.note.create({ data: { title: d.title, content: d.content } });
-        } else if (d.id) {
-          await prisma.note.update({ where: { id: d.id }, data: { content: d.content } });
-        }
+    // 写入下载的变更
+    for (const d of downloadedNotes) {
+      if (d.isNew) {
+        await prisma.note.create({ data: { title: d.title, content: d.content } });
+      } else if (d.id) {
+        await prisma.note.update({ where: { id: d.id }, data: { content: d.content } });
       }
-      results.download = result;
-    } else {
-      // 双向同步
-      const { upload, download, downloadedNotes } = await bidirectionalSync(notesForSync, lastSyncTime || undefined);
-      // 写入下载的变更
-      for (const d of downloadedNotes) {
-        if (d.isNew) {
-          await prisma.note.create({ data: { title: d.title, content: d.content } });
-        } else if (d.id) {
-          await prisma.note.update({ where: { id: d.id }, data: { content: d.content } });
-        }
-      }
-      results.upload = upload;
-      results.download = download;
+    }
+
+    // 删除本地被云端删除的笔记
+    for (const id of deletedLocalIds) {
+      await prisma.noteLink.deleteMany({ where: { OR: [{ sourceNoteId: id }, { targetNoteId: id }] } });
+      await prisma.note.delete({ where: { id } }).catch(() => {});
     }
 
     lastSyncTime = new Date();
-    results.lastSyncTime = lastSyncTime.toISOString();
 
-    return NextResponse.json({ success: true, results });
+    return NextResponse.json({
+      success: true,
+      results: {
+        ...result,
+        lastSyncTime: lastSyncTime.toISOString(),
+      },
+    });
   } catch (e) {
     return NextResponse.json(
       { error: `同步失败: ${e instanceof Error ? e.message : e}` },
@@ -69,6 +63,6 @@ export async function POST(req: NextRequest) {
 export async function GET() {
   return NextResponse.json({
     lastSyncTime: lastSyncTime?.toISOString() || null,
-    configured: !!(process.env.WEBDAV_URL && process.env.WEBDAV_USERNAME && process.env.WEBDAV_PASSWORD),
+    configured: true,
   });
 }

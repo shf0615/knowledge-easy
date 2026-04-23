@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/db";
 import { parseWikiLinks } from "@/lib/links";
-import { syncNoteToCloud, deleteNoteFromCloud } from "@/lib/sync-trigger";
+import { syncNoteToCloud, deleteNoteFromCloud, renameNoteOnCloud } from "@/lib/sync-trigger";
 
 // GET /api/notes/[id]
 export async function GET(
@@ -28,6 +28,11 @@ export async function PUT(
 ) {
   const { id } = await params;
   const body = await req.json();
+
+  // 先获取旧数据（用于检测标题变更）
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const oldNote = await prisma.note.findUnique({ where: { id }, include: { category: true } }) as any;
+
   const data: Record<string, unknown> = {};
   if (body.title !== undefined) data.title = body.title;
   if (body.content !== undefined) data.content = body.content;
@@ -41,8 +46,12 @@ export async function PUT(
     await syncNoteLinks(id, body.content);
   }
 
-  // 同步到云端
-  syncNoteToCloud(id).catch(() => {});
+  // 同步到云端：如果标题改了，先删旧文件再上传新的
+  if (oldNote && body.title !== undefined && body.title !== oldNote.title) {
+    renameNoteOnCloud(id, oldNote.title, oldNote.category?.name).catch(() => {});
+  } else {
+    syncNoteToCloud(id).catch(() => {});
+  }
 
   return NextResponse.json({ ...note, tags: note.tags ? JSON.parse(note.tags) : [] });
 }
